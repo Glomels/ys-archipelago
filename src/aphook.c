@@ -253,6 +253,9 @@ static volatile BOOL ap_connected_once = FALSE;
 static volatile BOOL ap_goal_complete = FALSE;
 static int ap_received_index = 0;
 
+#define MAX_PLAYERS 256
+static char player_names[MAX_PLAYERS][16];
+
 /* Tower items from slot_data */
 static int tower_items[MAX_TOWER_ITEMS];
 static int num_tower_items = 0;
@@ -1122,6 +1125,16 @@ static void ap_handle_connected(const char *obj) {
         log_msg("  %d locations already checked", count);
     }
 
+    const char *pl = json_find(obj, "players");
+    for (const char *p = json_array_first(pl); p; p = json_array_next(p)) {
+        const char *sv = json_find(p, "slot");
+        const char *av = json_find(p, "alias");
+        if (!sv || !av) continue;
+        int s = (int)json_read_int(sv);
+        if (s >= 0 && s < MAX_PLAYERS)
+            json_read_str(av, player_names[s], sizeof(player_names[s]));
+    }
+
     ap_connected = TRUE;
     ap_connected_once = TRUE;
     con_printf("#0AConnected as %s", cfg_slot);
@@ -1174,19 +1187,48 @@ static void ap_handle_room_update(const char *obj) {
     }
 }
 
+static void con_append(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(dst);
+    for (; *src && n + 2 < cap; src++) {
+        if(*src == '#' || *src == '<' || *src == '>' || *src == '$')
+            dst[n++] = *src;
+        dst[n++] = *src;
+    }
+    dst[n] = 0;
+}
+
 static void ap_handle_print(const char *obj) {
     const char *data = json_find(obj, "data");
     if (!data) return;
-    /* Just log the first text element */
-    const char *elem = json_array_first(data);
-    if (elem) {
-        const char *tv = json_find(elem, "text");
-        if (tv) {
-            char text[256];
-            json_read_str(tv, text, sizeof(text));
-            if (text[0]) log_msg("[AP] %s", text);
+    
+    char line[CON_WIDTH*2] = "";
+    for (const char *e = json_array_first(data); e; e = json_array_next(e)) {
+        char text[128], type[24] = "";
+        const char *tv = json_find(e, "text");
+        const char *yv = json_find(e, "type");
+        if (!tv) continue;
+        json_read_str(tv, text, sizeof(text));
+        if(yv) json_read_str(yv, type, sizeof(type));
+
+        if(strcmp(type, "player_id") == 0) {
+            int s = atoi(text);
+            if(s >= 0 && s < MAX_PLAYERS && player_names[s][0])
+                con_append(line, sizeof(line), player_names[s]);
+            else
+                con_append(line, sizeof(line), text);
+        } else if(strcmp(type, "item_id") == 0) {
+            con_append(line, sizeof(line), "item:");
+            con_append(line, sizeof(line), text);
+        } else if (strcmp(type, "location_id") == 0) {
+            con_append(line, sizeof(line), "loc:");
+            con_append(line, sizeof(line), text);
+        } else {
+            con_append(line, sizeof(line), text);
         }
     }
+    if(!line[0]) return;
+    log_msg("[AP] %s", line);
+    con_print(line);
 }
 
 /* Process one AP packet (JSON object) */
