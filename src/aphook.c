@@ -323,13 +323,44 @@ static void con_print(const char *text) {
     LeaveCriticalSection(&con_cs);
 }
 
-static_void con_printf(const char *fmt, ...){
+static void con_printf(const char *fmt, ...){
     char buf[CON_WIDTH];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     con_print(buf);
+}
+
+static void parse_server(char *val) {
+    char *colon = strchr(val, ":");
+    if(colon) {
+        *colon = 0;
+        cfg_port = atoi(colon + 1);
+    }
+    snprintf(cfg_host, sizeof(cfg_host), "%s", val);
+}
+
+static void con_submit(char *line) {
+    switch (con_mode) {
+        case CON_HOST:
+            if(line[0]) parse_server(line);
+            con_mode = CON_SLOT;
+            break;
+        case CON_SLOT:
+            if(line[0]) snprintf(cfg_slot, sizeof(cfg_slot), "%s", line);
+            con_mode = CON_PASS;
+            break;
+        case CON_PASS:
+            if(line[0]) snprintf(cfg_password, sizeof(cfg_password), "%s", line);
+            con_mode = CON_CHAT;
+            con_printf("Connecting to %s:%d as %s...", cfg_host, cfg_port, cfg_slot);
+            InterlockedExchange(&connect_requested, 1);
+            break;
+        case CON_CHAT:
+            con_print(line);
+            break;
+    }
 }
 
 /* ========================================================================= */
@@ -513,8 +544,8 @@ static LRESULT CALLBACK con_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 snprintf(line, sizeof(line), "%s", con_input);
                 con_input[0] = 0;
                 LeaveCriticalSection(&con_cs);
-                log_msg("[con] submit: %s", line);
-                con_print(line);
+                if(con_mode != CON_PASS) log_msg("[con] submit: %s", line);
+                con_submit(line);
                 return 0;
             } else if (c >= 32 && c <= 126 && c != '#' && n <CON_WIDTH - 1) {
                 con_input[n] = c;
@@ -1219,15 +1250,7 @@ static BOOL load_config(void) {
         char *key = line, *val = eq + 1;
 
         if (strcmp(key, "server") == 0) {
-            /* Parse host:port */
-            char *colon = strchr(val, ':');
-            if (colon) {
-                *colon = 0;
-                strncpy(cfg_host, val, sizeof(cfg_host) - 1);
-                cfg_port = atoi(colon + 1);
-            } else {
-                strncpy(cfg_host, val, sizeof(cfg_host) - 1);
-            }
+            parse_server(val);
         }
         else if (strcmp(key, "slot") == 0)
             strncpy(cfg_slot, val, sizeof(cfg_slot) - 1);
