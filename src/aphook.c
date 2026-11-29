@@ -333,7 +333,7 @@ static void con_printf(const char *fmt, ...){
 }
 
 static void parse_server(char *val) {
-    char *colon = strchr(val, ":");
+    char *colon = strchr(val, ':');
     if(colon) {
         *colon = 0;
         cfg_port = atoi(colon + 1);
@@ -1217,7 +1217,7 @@ static void ap_handle_packet(const char *obj) {
     else if (strcmp(cmd, "ConnectionRefused") == 0) {
         char err[48] = "unknown";
         const char *ev = json_find(obj, "errors");
-        const char *e0 = ev ? json_array_First(ev) : NULL;
+        const char *e0 = ev ? json_array_first(ev) : NULL;
         if (e0) json_read_str(e0, err, sizeof(err));
         con_printf("#0CRefused: %s", err);
         con_mode = CON_SLOT;
