@@ -267,6 +267,23 @@ static volatile BOOL permitted[ITEM_COUNT];
  * (parsed by game's text renderer at 0x451370) */
 static char ap_status_text[64] = "#0EAP: Starting...";
 
+static volatile LONG console_open = 0;
+
+#define CANVAS_H 270
+#define LINE_H 14
+#define CON_X 16
+#define CON_LINES 5
+#define CON_WIDTH 96
+static char con_input[CON_WIDTH];
+static char con_last[CON_WIDTH];
+static char con_hist[CON_LINES][CON_WIDTH];
+static CRITICAL_SECTION con_cs;
+static volatile LONG swallow_char = 0;
+
+enum {CON_HOST, CON_SLOT, CON_PASS, CON_CHAT};
+static volatile LONG con_mode = CON_HOST;
+static volatile LONG connect_requested = 0;
+
 /* Config */
 static char cfg_host[256] = "localhost";
 static int  cfg_port = 38281;
@@ -296,6 +313,23 @@ static void log_msg(const char *fmt, ...) {
     fprintf(g_log, "\n");
     fflush(g_log);
     va_end(ap);
+}
+
+static void con_print(const char *text) {
+    EnterCriticalSection(&con_cs);
+    for (int i = 0; i < CON_LINES - 1; i++)
+        memcpy(con_hist[i], con_hist[i + 1], CON_WIDTH);
+    snprintf(con_hist[CON_LINES - 1], CON_WIDTH, "%s", text);
+    LeaveCriticalSection(&con_cs);
+}
+
+static_void con_printf(const char *fmt, ...){
+    char buf[CON_WIDTH];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    con_print(buf);
 }
 
 /* ========================================================================= */
@@ -418,7 +452,7 @@ static void draw_ap_status(void) {
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x24) = 0x7FFFFFFF; /* max chars */
 
     /* Draw below FPS counter: FPS is at y=30, we use y=44 */
-    game_draw_text(text_struct, text_output, 100, 44, ap_status_text, 0);
+    game_draw_text(text_struct, text_output, CON_X, LINE_H, ap_status_text, 0);
 
     /* Restore text struct fields */
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x54) = save_opacity;
@@ -426,10 +460,139 @@ static void draw_ap_status(void) {
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x24) = save_maxchars;
 }
 
+static void draw_console(void) {
+    if(!console_open) return;
+
+    void *ts = (void *)TEXT_STRUCT_ADDR;
+    void *out = (void *)TEXT_OUTPUT_ADDR;
+    volatile DWORD *f = (volatile DWORD *)TEXT_STRUCT_ADDR;
+
+    DWORD s_op = f[0x54/4], s_al = f[0x28/4], s_mx = f[0x24/4];
+    f[0x54/4] = 0x10;
+    f[0x28/4] = 0;
+    f[0x24/4] = 0x7FFFFFFF;
+
+    char hist[CON_LINES][CON_WIDTH], input[CON_WIDTH];
+
+    EnterCriticalSection(&con_cs);
+    for (int i = 0; i < CON_LINES; i++)
+        snprintf(hist[i], sizeof(hist[i]), "#0E%s", con_hist[i]);
+    snprintf(input, sizeof(input), ">> %s_", con_input);
+    LeaveCriticalSection(&con_cs);
+
+    int y_input = CANVAS_H - 10 - LINE_H;
+    for(int i = 0; i < CON_LINES; i++) {
+        int y = y_input - (CON_LINES - i) * LINE_H;
+        game_draw_text(ts, out, CON_X, y, hist[i], 0);
+    }
+    game_draw_text(ts, out, CON_X, y_input, input, 0);
+
+    f[0x54/4] = s_op; f[0x28/4] = s_al; f[0x24/4] = s_mx;
+}
+
+static WNDPROC orig_wndproc;
+
+static LRESULT CALLBACK con_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if(msg == WM_KEYDOWN && wp == VK_OEM_3) {
+        InterlockedExchange(&console_open, !console_open);
+        swallow_char = 1;
+        return 0;
+    }
+    if(msg == WM_KEYUP && wp == VK_OEM_3) return 0;
+    if(msg == WM_CHAR && swallow_char) { swallow_char = 0; return 0; }
+
+    if(console_open) {
+        if(msg == WM_CHAR) {
+            char c = (char)wp;
+            EnterCriticalSection(&con_cs);
+            size_t n = strlen(con_input);
+            if(c == '\b') {
+                if(n > 0) con_input[n - 1] = 0;
+            } else if(c == '\r') {
+                char line[CON_WIDTH];
+                snprintf(line, sizeof(line), "%s", con_input);
+                con_input[0] = 0;
+                LeaveCriticalSection(&con_cs);
+                log_msg("[con] submit: %s", line);
+                con_print(line);
+                return 0;
+            } else if (c >= 32 && c <= 126 && c != '#' && n <CON_WIDTH - 1) {
+                con_input[n] = c;
+                con_input[n + 1] = 0;
+            }
+            LeaveCriticalSection(&con_cs);
+            return 0;
+        }
+        if(msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)
+            return 0;
+    }
+    return CallWindowProcA(orig_wndproc, h, msg, wp, lp);
+}
+
+static BOOL CALLBACK find_game_window(HWND hwnd, LPARAM lparam) {
+    DWORD pid;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if(pid == GetCurrentProcessId() && IsWindowVisible(hwnd)) {
+        *(HWND *)lparam = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static DWORD WINAPI console_thread(LPVOID param) {
+    (void)param;
+    HWND hwnd = NULL;
+    while(!hwnd) {
+        EnumWindows(find_game_window, (LPARAM)&hwnd);
+        if(!hwnd) Sleep(200);
+    }
+    char cls[64];
+    GetClassNameA(hwnd, cls, sizeof(cls));
+    log_msg("game window %p class=%s", (void *)hwnd, cls);
+
+    orig_wndproc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)con_wndproc);
+    log_msg("wndproc hooked, orig=%p", (void *)orig_wndproc);
+    return 0;
+}
+
+#define IAT_GETKEYSTATE 0x4CF288
+#define IAT_GETASYNCKEYSTATE 0x4CF28C
+
+typedef SHORT (WINAPI *keystate_fn)(int);
+static keystate_fn real_GetKeyState;
+static keystate_fn real_GetAsyncKeyState;
+
+static SHORT WINAPI my_GetKeyState(int vk) {
+    if (console_open) return 0;
+    return real_GetKeyState(vk);
+}
+
+static SHORT WINAPI my_GetAsyncKeyState(int vk) {
+    if (console_open) return 0;
+    return real_GetAsyncKeyState(vk);
+}
+
+static BOOL patch_iat_slot(DWORD slot_addr, const char *func, void *mine, void **real) {
+    void **slot = (void **)slot_addr;
+    void *expected = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), func);
+    if (*slot != expected) {
+        log_msg("IAT %s: slot 0x%08X has %p, expected %p", func, slot_addr, *slot, expected);
+        return FALSE;
+    }
+    DWORD old;
+    VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old);
+    *real = *slot;
+    *slot = mine;
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    log_msg("IAT %s patched", func);
+    return TRUE;
+}
+
 /* Naked-ish trampoline: call original function, then draw status */
 static void __cdecl render_hook_impl(void) {
     ((void (__cdecl *)(void))RENDER_ORIG_FUNC)();
     draw_ap_status();
+    draw_console();
 }
 
 static BOOL install_render_hook(void) {
@@ -1387,12 +1550,17 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
 
         InitializeCriticalSection(&loc_cs);
         InitializeCriticalSection(&item_cs);
+        InitializeCriticalSection(&con_cs);
         memset((void *)permitted, 0, sizeof(permitted));
 
         install_render_hook();
 
+        patch_iat_slot(IAT_GETKEYSTATE, "GetKeyState", (void *)my_GetKeyState, (void **)&real_GetKeyState);
+        patch_iat_slot(IAT_GETASYNCKEYSTATE, "GetAsyncKeyState", (void *)my_GetAsyncKeyState, (void **)&real_GetAsyncKeyState);
+
         CreateThread(NULL, 0, network_thread, NULL, 0, NULL);
         CreateThread(NULL, 0, monitor_thread, NULL, 0, NULL);
+        CreateThread(NULL, 0, console_thread, NULL, 0, NULL);
     }
 
     return TRUE;

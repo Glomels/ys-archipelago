@@ -26,6 +26,9 @@ An [Archipelago](https://archipelago.gg) multiworld randomizer for **Ys I Chroni
 # Build everything
 tools/build_apworld.sh
 
+# Build and copy aphook.dll into the game folder
+tools/build_apworld.sh --game-dir "/path/to/Ys I"
+
 # Deploy to game directory
 tools/setup_mod.sh [server] [slot] [password]
 ```
