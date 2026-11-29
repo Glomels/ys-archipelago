@@ -249,6 +249,7 @@ static CRITICAL_SECTION item_cs;
 static volatile int ap_slot = 0;
 static volatile int ap_goal = 0;
 static volatile BOOL ap_connected = FALSE;
+static volatile BOOL ap_connected_once = FALSE;
 static volatile BOOL ap_goal_complete = FALSE;
 static int ap_received_index = 0;
 
@@ -265,7 +266,6 @@ static volatile BOOL permitted[ITEM_COUNT];
 /* On-screen status text (updated by network thread)
  * Color via inline codes: #XY sets color to hex byte XY
  * (parsed by game's text renderer at 0x451370) */
-static char ap_status_text[64] = "#0EAP: Starting...";
 
 static volatile LONG console_open = 0;
 
@@ -482,9 +482,6 @@ static void draw_ap_status(void) {
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x28) = 2;          /* alignment */
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x24) = 0x7FFFFFFF; /* max chars */
 
-    /* Draw below FPS counter: FPS is at y=30, we use y=44 */
-    game_draw_text(text_struct, text_output, CON_X, LINE_H, ap_status_text, 0);
-
     /* Restore text struct fields */
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x54) = save_opacity;
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x28) = save_align;
@@ -509,6 +506,18 @@ static void draw_console(void) {
     for (int i = 0; i < CON_LINES; i++)
         snprintf(hist[i], sizeof(hist[i]), "#0E%s", con_hist[i]);
     snprintf(input, sizeof(input), ">> %s_", con_input);
+    if(con_mode == CON_HOST)
+        snprintf(input, sizeof(input), "Host [%s:%d]: %s_", cfg_host, cfg_port, con_input);
+    else if (con_mode == CON_SLOT)
+        snprintf(input, sizeof(input), "Slot [%s]: %s_", cfg_slot, con_input);
+    else if (con_mode == CON_PASS) {
+        char stars[CON_WIDTH];
+        size_t n = strlen(con_input);
+        memset(stars, '*', n);
+        stars[n] = 0;
+        snprintf(input, sizeof(input), "Password: %s_", stars);
+    }
+    else snprintf(input, sizeof(input), ">> %s_", con_input);
     LeaveCriticalSection(&con_cs);
 
     int y_input = CANVAS_H - 10 - LINE_H;
@@ -1114,7 +1123,8 @@ static void ap_handle_connected(const char *obj) {
     }
 
     ap_connected = TRUE;
-    snprintf(ap_status_text, sizeof(ap_status_text), "#0AAP: Connected (%s)", cfg_slot);
+    ap_connected_once = TRUE;
+    con_printf("#0AConnected as %s", cfg_slot);
     log_msg("Connected! slot=%d goal=%d tower_items=%d",
             ap_slot, ap_goal, num_tower_items);
 }
@@ -1205,8 +1215,13 @@ static void ap_handle_packet(const char *obj) {
         ap_handle_print(obj);
     }
     else if (strcmp(cmd, "ConnectionRefused") == 0) {
-        snprintf(ap_status_text, sizeof(ap_status_text), "#0CAP: Refused");
-        log_msg("Connection refused!");
+        char err[48] = "unknown";
+        const char *ev = json_find(obj, "errors");
+        const char *e0 = ev ? json_array_First(ev) : NULL;
+        if (e0) json_read_str(e0, err, sizeof(err));
+        con_printf("#0CRefused: %s", err);
+        con_mode = CON_SLOT;
+        InterlockedExchange(&connect_requested, 0);
     }
 }
 
@@ -1471,7 +1486,7 @@ static DWORD WINAPI network_thread(LPVOID param) {
     (void)param;
 
     log_msg("network thread started, waiting for config...");
-    while (!load_config()) Sleep(1000);
+    load_config();
 
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -1479,13 +1494,18 @@ static DWORD WINAPI network_thread(LPVOID param) {
     int retry_delay = 1000;
     char *recv_buf = (char *)malloc(WS_BUF_SIZE);
 
+    while (!connect_requested) Sleep(100);
     while (1) {
-        snprintf(ap_status_text, sizeof(ap_status_text), "#0EAP: Connecting...");
         log_msg("connecting to %s:%d...", cfg_host, cfg_port);
 
         if (!ws_connect(cfg_host, cfg_port)) {
-            snprintf(ap_status_text, sizeof(ap_status_text), "#0CAP: No Server");
             log_msg("connection failed, retrying in %dms...", retry_delay);
+            if(!ap_connected_once) {
+                con_printf("#0CCan't reach %s:%d", cfg_host, cfg_port);
+                con_mode = CON_HOST;
+                InterlockedExchange(&connect_requested, 0);
+                continue;
+            }
             Sleep(retry_delay);
             if (retry_delay < 30000) retry_delay *= 2;
             continue;
@@ -1498,6 +1518,7 @@ static DWORD WINAPI network_thread(LPVOID param) {
                    (char *)&timeout_ms, sizeof(timeout_ms));
 
         while (1) {
+            if(!connect_requested) break;
             /* Try to receive a message */
             int len = ws_recv_text(recv_buf, WS_BUF_SIZE - 1);
             if (len > 0) {
@@ -1541,7 +1562,6 @@ static DWORD WINAPI network_thread(LPVOID param) {
         /* Disconnected — cleanup and retry */
         ws_close();
         ap_connected = FALSE;
-        snprintf(ap_status_text, sizeof(ap_status_text), "#0CAP: Disconnected");
         log_msg("disconnected, retrying...");
         Sleep(retry_delay);
     }
