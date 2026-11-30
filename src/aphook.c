@@ -28,6 +28,7 @@
 
 #include "tinf.h"
 #include "cJSON.h"
+#include "tls.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -490,6 +491,9 @@ static int  cfg_port = 38281;
 static char cfg_slot[64] = "Adol";
 static char cfg_password[64] = "";
 
+enum { SCHEME_AUTO, SCHEME_WSS, SCHEME_WS };
+static int cfg_scheme = SCHEME_AUTO;
+
 /* Paths resolved at load time (relative to DLL location) */
 static char g_log_path[MAX_PATH];
 static char g_config_path[MAX_PATH];
@@ -538,6 +542,10 @@ static void con_printf(const char *fmt, ...){
 }
 
 static void parse_server(char *val) {
+    if(strncmp(val, "wss://", 6) == 0) { cfg_scheme = SCHEME_WSS; val += 6; }
+    else if (strncmp(val, "ws://", 5) == 0) { cfg_scheme = SCHEME_WS; val += 5; }
+    else cfg_scheme = SCHEME_AUTO;
+
     char *colon = strchr(val, ':');
     if(colon) {
         *colon = 0;
@@ -946,6 +954,16 @@ static SOCKET ws_sock = INVALID_SOCKET;
 static char ws_recv_buf[WS_BUF_SIZE];
 static int ws_recv_len = 0;
 
+static BOOL ws_tls = FALSE;
+
+static int net_send(const char *buf, int len) {
+    return ws_tls ? tls_send(buf, len) : send(ws_sock, buf, len, 0);
+}
+
+static int net_recv(char *buf, int len) {
+    return ws_tls ? tls_recv(buf, len) : recv(ws_sock, buf, len, 0);
+}
+
 /* Base64 encode (minimal, for WebSocket key) */
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static void base64_encode(const BYTE *in, int len, char *out) {
@@ -970,7 +988,7 @@ static void base64_encode(const BYTE *in, int len, char *out) {
     out[j] = 0;
 }
 
-static BOOL ws_connect(const char *host, int port) {
+static BOOL ws_connect(const char *host, int port, BOOL use_tls) {
     struct addrinfo hints, *res;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -998,6 +1016,17 @@ static BOOL ws_connect(const char *host, int port) {
         return FALSE;
     }
     freeaddrinfo(res);
+    ws_tls = FALSE;
+    if(use_tls) {
+        if(!tls_connect(ws_sock, host)) {
+            log_msg("TLS handshake with %s failed (0x%081X)", host, (unsigned long)tls_last_status());
+            closesocket(ws_sock);
+            ws_sock = INVALID_SOCKET;
+            return FALSE;
+        }
+        ws_tls = TRUE;
+        log_msg("TLS established with %s", host);
+    }
 
     /* WebSocket handshake */
     BYTE key_bytes[16];
@@ -1017,10 +1046,10 @@ static BOOL ws_connect(const char *host, int port) {
         "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n"
         "\r\n", host, port, ws_key);
 
-    send(ws_sock, req, req_len, 0);
+    net_send(req, req_len);
 
     char resp[1024];
-    int resp_len = recv(ws_sock, resp, sizeof(resp) - 1, 0);
+    int resp_len = net_recv(resp, sizeof(resp) - 1);
     if (resp_len <= 0) {
         closesocket(ws_sock);
         ws_sock = INVALID_SOCKET;
@@ -1083,7 +1112,7 @@ static BOOL ws_send_text(const char *text, int len) {
     hlen += 4;
 
     /* Send header */
-    if (send(ws_sock, (char *)header, hlen, 0) != hlen) return FALSE;
+    if (net_send((char *)header, hlen) != hlen) return FALSE;
 
     /* Mask and send payload */
     BYTE *masked = (BYTE *)malloc(len);
@@ -1091,7 +1120,7 @@ static BOOL ws_send_text(const char *text, int len) {
     for (int i = 0; i < len; i++)
         masked[i] = ((BYTE *)text)[i] ^ mk[i & 3];
 
-    int sent = send(ws_sock, (char *)masked, len, 0);
+    int sent = net_send((char *)masked, len);
     free(masked);
     return sent == len;
 }
@@ -1100,8 +1129,8 @@ static BOOL ws_send_text(const char *text, int len) {
  * Returns: 1 = OK, 0 = timeout, -1 = error/disconnect */
 static int ws_fill(int need) {
     while (ws_recv_len < need) {
-        int n = recv(ws_sock, ws_recv_buf + ws_recv_len,
-                     WS_BUF_SIZE - ws_recv_len, 0);
+        int n = net_recv(ws_recv_buf + ws_recv_len,
+                     WS_BUF_SIZE - ws_recv_len);
         if (n > 0) {
             ws_recv_len += n;
             continue;
@@ -1165,10 +1194,10 @@ static int ws_recv_text(char *out, int maxlen) {
             /* Ping → respond with pong echoing payload */
             BYTE pong_hdr[2] = {0x8A, 0x80 | (BYTE)payload_len};
             DWORD mk = 0;
-            send(ws_sock, (char *)pong_hdr, 2, 0);
-            send(ws_sock, (char *)&mk, 4, 0);
+            net_send((char *)pong_hdr, 2);
+            net_send((char *)&mk, 4);
             if (payload_len > 0)
-                send(ws_sock, payload, (int)payload_len, 0);
+                net_send(payload, (int)payload_len);
         } else if (opcode == 0x8) {
             log_msg("WebSocket close frame received");
             result = -1;
@@ -1216,6 +1245,7 @@ static int ws_recv_text(char *out, int maxlen) {
 }
 
 static void ws_close(void) {
+    if(ws_tls) { tls_close(); ws_tls = FALSE; }
     if (ws_sock != INVALID_SOCKET) {
         closesocket(ws_sock);
         ws_sock = INVALID_SOCKET;
@@ -1818,7 +1848,18 @@ static DWORD WINAPI network_thread(LPVOID param) {
         while (!connect_requested) Sleep(100);
         log_msg("connecting to %s:%d...", cfg_host, cfg_port);
 
-        if (!ws_connect(cfg_host, cfg_port)) {
+        BOOL ok;
+        if(cfg_scheme == SCHEME_WS)
+            ok = ws_connect(cfg_host, cfg_port, FALSE);
+        else {
+            ok = ws_connect(cfg_host, cfg_port, TRUE);
+            if (!ok && cfg_scheme == SCHEME_AUTO)
+                ok = ws_connect(cfg_host, cfg_port, FALSE);
+        }
+        if (ok && cfg_scheme == SCHEME_AUTO)
+            cfg_scheme = ws_tls ? SCHEME_WSS : SCHEME_WS;
+
+        if (!ok) {
             log_msg("connection failed, retrying in %dms...", retry_delay);
             if(!ap_connected_once) {
                 con_printf("#0CCan't reach %s:%d", cfg_host, cfg_port);

@@ -47,7 +47,7 @@ CC=i686-w64-mingw32-gcc
 
 # Cross-compile DLLs (requires mingw-w64)
 echo "Building aphook.dll..."
-$CC -shared -O2 -static-libgcc -Isrc/tinf -Isrc/cjson -o player/aphook.dll src/aphook.c src/tinf/tinflate.c src/cjson/cJSON.c -lws2_32 -lkernel32
+$CC -shared -O2 -static-libgcc -Isrc/tinf -Isrc/cjson -o player/aphook.dll src/aphook.c src/tinf/tinflate.c src/cjson/cJSON.c src/tls.c -lws2_32 -lsecur32 -lkernel32
 if [ $? -eq 0 ]; then
     echo "  Built: player/aphook.dll"
     if [ -n "$GAME_DIR" ]; then

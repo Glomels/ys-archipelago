@@ -49,7 +49,7 @@ fi
 
 # Step 1: Compile DLLs
 echo "[1/4] Compiling aphook.dll..."
-$CC -shared -O2 -static-libgcc -I"$ROOT_DIR/src/tinf" -I"$ROOT_DIR/src/cjson" -o "$ROOT_DIR/player/aphook.dll" "$ROOT_DIR/src/aphook.c" "$ROOT_DIR/src/tinf/tinflate.c" "$ROOT_DIR/src/cjson/cJSON.c" -lws2_32 -lkernel32
+$CC -shared -O2 -static-libgcc -I"$ROOT_DIR/src/tinf" -I"$ROOT_DIR/src/cjson" -o "$ROOT_DIR/player/aphook.dll" "$ROOT_DIR/src/aphook.c" "$ROOT_DIR/src/tinf/tinflate.c" "$ROOT_DIR/src/cjson/cJSON.c" "$ROOT_DIR/src/tls.c" -lws2_32 -lsecur32 -lkernel32
 echo "  OK"
 
 echo "[1/4] Compiling steam_api.dll (proxy)..."
