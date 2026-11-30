@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "tinf.h"
+#include "cJSON.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -408,11 +409,11 @@ static int ap_received_index = 0;
 #define MAX_PLAYERS 256
 static char player_names[MAX_PLAYERS][16];
 
-typedef struct { long id; char *name; } NameEntry;
+typedef struct { long long id; char *name; } NameEntry;
 typedef struct { NameEntry *e; int count, cap; } NameTable;
 static NameTable item_names, loc_names;
 
-static void names_add(NameTable *t, long id, const char *name) {
+static void names_add(NameTable *t, long long id, const char *name) {
     if (t->count == t->cap) {
         t->cap = t->cap ? t->cap * 2 : 1024;
         t->e = realloc(t->e, t->cap * sizeof(NameEntry));
@@ -422,19 +423,17 @@ static void names_add(NameTable *t, long id, const char *name) {
     t->count++;
 }
 
-static const char *names_find(NameTable *t, long id) {
+static const char *names_find(NameTable *t, long long id) {
     for (int i = 0; i < t->count; i++)
         if (t->e[i].id == id) return t->e[i].name;
     return NULL;
 }
 
-static void names_load(NameTable *t, const char *obj) {
-    char name[128];
-    for (const char *k = json_obj_first(obj); k; ) {
-        const char *v = json_key_value(k, name, sizeof(name));
-        if (!v) break;
-        names_add(t, json_read_int(v), name);
-        k = json_obj_next(v);
+static void names_load(NameTable *t, cJSON *obj) {
+    cJSON *kv;
+    cJSON_ArrayForEach(kv, obj) {
+        if(cJSON_IsNumber(kv))
+            names_add(t, (long long)kv->valuedouble, kv->string);
     }
 }
 
@@ -1295,6 +1294,18 @@ static void ap_handle_room_update(const char *obj) {
 static void con_append(char *dst, size_t cap, const char *src) {
     size_t n = strlen(dst);
     for (; *src && n + 2 < cap; src++) {
+        unsigned char u = (unsigned char)*src;
+        if(u == 0x1B && src[1] == '[') {
+            src += 2;
+            while (*src && !((*src >= 'A' && *src <= 'Z') || (*src >= 'a'
+                && *src <= 'z'))) src++;
+            if(!*src) break;
+            continue;
+        }
+        if(u >= 0x80 && u < 0xC0) continue;
+        if(u >= 0xC0) { dst[n++] = '?'; continue; }
+        if(u < 32) continue;
+
         if(*src == '#' || *src == '<' || *src == '>' || *src == '$')
             dst[n++] = *src;
         dst[n++] = *src;
@@ -1325,34 +1336,27 @@ static void str_append(char *dst, size_t cap, const char *src) {
     snprintf(dst + n, cap - n, "%s", src);
 }
 
-static void ap_handle_print(const char *obj) {
-    const char *data = json_find(obj, "data");
-    if (!data) return;
-    
+static void ap_handle_print(cJSON *pkt) {
     char line[512] = "";
-    for (const char *e = json_array_first(data); e; e = json_array_next(e)) {
-        char text[512], type[24] = "";
-        const char *tv = json_find(e, "text");
-        const char *yv = json_find(e, "type");
-        if (!tv) continue;
-        json_read_str(tv, text, sizeof(text));
-        if(yv) json_read_str(yv, type, sizeof(type));
+    cJSON *e;
+    cJSON_ArrayForEach(e, cJSON_GetObjectItem(pkt, "data")) {
+        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(e, "text"));
+        const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(e, "type"));
+        if(!text) continue;
+        if(!type) type = "";
 
         if(strcmp(type, "player_id") == 0) {
             int s = atoi(text);
             if(s >= 0 && s < MAX_PLAYERS && player_names[s][0])
-                str_append(line, sizeof(line), player_names[s]);
-            else
-                str_append(line, sizeof(line), text);
+                text = player_names[s];
         } else if(strcmp(type, "item_id") == 0) {
-            const char *nm = names_find(&item_names, atol(text));
-            str_append(line, sizeof(line), nm ? nm : text);
+            const char *nm = names_find(&item_names, strtoll(text, NULL, 10));
+            if(nm) text = nm;
         } else if (strcmp(type, "location_id") == 0) {
-            const char *nm = names_find(&loc_names, atol(text));
-            str_append(line, sizeof(line), nm ? nm : text);
-        } else {
-            str_append(line, sizeof(line), text);
+            const char *nm = names_find(&loc_names, strtoll(text, NULL, 10));
+            if (nm) text = nm;
         }
+        str_append(line, sizeof(line), text);
     }
     if(!line[0]) return;
     log_msg("[AP] %s", line);
@@ -1373,13 +1377,13 @@ static void ap_request_datapackage(const char *roominfo) {
 }
 
 /* Process one AP packet (JSON object) */
-static void ap_handle_packet(const char *obj) {
-    const char *cmd_v = json_find(obj, "cmd");
-    if (!cmd_v) return;
-
-    char cmd[32];
-    json_read_str(cmd_v, cmd, sizeof(cmd));
+static void ap_handle_packet(cJSON *pkt) {
+    const char *cmd = cJSON_GetStringValue(cJSON_GetObjectItem(pkt, "cmd"));
+    if (!cmd) return;
     log_msg("PACKET cmd='%s'", cmd);
+
+    char *obj = cJSON_PrintUnformatted(pkt);
+    if (!obj) return;
 
     if (strcmp(cmd, "RoomInfo") == 0) {
         log_msg("RoomInfo received, sending Connect...");
@@ -1396,7 +1400,7 @@ static void ap_handle_packet(const char *obj) {
         ap_handle_room_update(obj);
     }
     else if (strcmp(cmd, "PrintJSON") == 0) {
-        ap_handle_print(obj);
+        ap_handle_print(pkt);
     }
     else if (strcmp(cmd, "ConnectionRefused") == 0) {
         char err[48] = "unknown";
@@ -1408,40 +1412,34 @@ static void ap_handle_packet(const char *obj) {
         InterlockedExchange(&connect_requested, 0);
     }
     else if (strcmp(cmd, "DataPackage") == 0) {
-        const char *games = json_find(json_find(obj, "data"), "games");
-        char game[96];
-        for (const char *k = json_obj_first(games); k; ) {
-            const char *gv = json_key_value(k, game, sizeof(game));
-            if (!gv) break;
-            names_load(&item_names, json_find(gv, "item_name_to_id"));
-            names_load(&loc_names, json_find(gv, "location_name_to_id"));
+        cJSON *games = cJSON_GetObjectItem(cJSON_GetObjectItem(pkt, "data"), "games");
+        cJSON *g;
+        cJSON_ArrayForEach(g, games) {
+            names_load(&item_names, cJSON_GetObjectItem(g, "item_name_to_id"));
+            names_load(&loc_names, cJSON_GetObjectItem(g, "location_name_to_id"));
             log_msg("datapackage %s: %d items, %d locations total",
-                game, item_names.count, loc_names.count);
-            k = json_obj_next(gv);
+                g->string, item_names.count, loc_names.count);
         }
     }
+    cJSON_free(obj);
 }
 
 /* Process a received WebSocket message (JSON array of packets) */
 static void ap_process_message(const char *msg) {
-    const char *p = skip_ws(msg);
-    if (*p != '[') {
-        log_msg("MSG not array: %.80s", msg);
+    cJSON *root = cJSON_Parse(msg);
+    if(!cJSON_IsArray(root)) {
+        log_msg("MSG not a JSON array: %.80s", msg);
+        cJSON_Delete(root);
         return;
     }
-
-    /* Log first 200 chars of raw message for debugging */
-    log_msg("MSG (len=%d): %.200s", (int)strlen(msg), msg);
-
-    const char *elem = json_array_first(p);
-    int pkt_idx = 0;
-    while (elem) {
-        if (*elem == '{')
-            ap_handle_packet(elem);
-        pkt_idx++;
-        elem = json_array_next(elem);
+    int n = 0;
+    cJSON *pkt;
+    cJSON_ArrayForEach(pkt, root) {
+        if (cJSON_IsObject(pkt)) ap_handle_packet(pkt);
+        n++;
     }
-    log_msg("MSG parsed %d packets", pkt_idx);
+    log_msg("MSG parsed %d packets", n);
+    cJSON_Delete(root);
 }
 
 /* ========================================================================= */
