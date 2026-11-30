@@ -674,11 +674,6 @@ typedef void (__attribute__((thiscall)) *draw_text_fn)(
 
 static draw_text_fn game_draw_text = (draw_text_fn)DRAW_TEXT_FUNC;
 
-#define FILL_RECT_FUNC 0x459E30
-
-typedef void (__attribute__((thiscall)) *fill_rect_fn)(void *surf, int a, int b, RECT *r, int unused);
-static fill_rect_fn game_fill_rect = (fill_rect_fn)FILL_RECT_FUNC;
-
 static void draw_ap_status(void) {
     void *text_struct = (void *)TEXT_STRUCT_ADDR;
     void *text_output = (void *)TEXT_OUTPUT_ADDR;
@@ -748,18 +743,6 @@ static void draw_console(void) {
     LeaveCriticalSection(&con_cs);
 
     int y_input = CANVAS_H - CON_BOTTOM - LINE_H;
-    int first = CON_LINES;
-    for (int i = 0; i < CON_LINES; i++)
-        if (open || now - times[i] < TOAST_MS) { first = i; break; }
-    
-    if (open || first < CON_LINES) {
-        RECT r;
-        r.left = CON_X - 4;
-        r.right = CANVAS_W = CON_X + 4;
-        r.top = y_input - (CON_LINES - first) * LINE_H - 3;
-        r.bottom = open ? y_input + LINE_H : y_input - 1;
-        game_fill_rect(out, 1, 0x0F, &r, 0);
-    }
     for(int i = 0; i < CON_LINES; i++) {
         if(!open && now == times[i] >= TOAST_MS) continue;
         int y = y_input - (CON_LINES - i) * LINE_H;
