@@ -201,6 +201,9 @@ static const char *json_obj_next(const char *v) {
 #define GOBAN_FLAG_3     0x531CEC
 #define GOLD_ADDR        0x53180C
 
+#define HP_ADDR          0x5317FC
+#define MAX_HP_ADDR      0x531800
+
 /* Text rendering (reverse-engineered from FPS display code) */
 #define DRAW_TEXT_FUNC    0x451370
 #define TEXT_STRUCT_ADDR  0x52C900
@@ -405,6 +408,11 @@ static volatile int ap_goal = 0;
 static volatile BOOL ap_connected = FALSE;
 static volatile BOOL ap_connected_once = FALSE;
 static volatile BOOL ap_goal_complete = FALSE;
+static volatile BOOL ap_deathlink = FALSE;
+static volatile LONG death_in = 0;
+static volatile LONG death_out = 0;
+
+static BOOL death_from_link = FALSE;
 static int ap_received_index = 0;
 
 #define MAX_PLAYERS 256
@@ -1293,7 +1301,7 @@ static BOOL ap_send_location_checks(DWORD *codes, int count) {
     int n = snprintf(p, rem, "[{\"cmd\":\"LocationChecks\",\"locations\":[");
     p += n; rem -= n;
     for (int i = 0; i < count; i++) {
-        n = snprintf(p, rem, "%s%u", i > 0 ? "," : "", codes[i]);
+        n = snprintf(p, rem, "%s%lu", i > 0 ? "," : "", codes[i]);
         p += n; rem -= n;
     }
     n = snprintf(p, rem, "]}]");
@@ -1307,62 +1315,60 @@ static BOOL ap_send_goal_complete(void) {
     return ws_send_text(msg_buf, len);
 }
 
-static void ap_handle_connected(const char *obj) {
-    const char *v;
+static long long cj_num(cJSON *obj, const char *key, long long def) {
+    cJSON *v = cJSON_GetObjectItem(obj, key);
+    if (cJSON_IsNumber(v)) return (long long)v->valuedouble;
+    if (cJSON_IsBool(v)) return cJSON_IsTrue(v) ? 1 : 0;
+    return def;
+}
 
-    v = json_find(obj, "slot");
-    if (v) ap_slot = (int)json_read_int(v);
+static void ap_handle_connected(cJSON *pkt) {
+    ap_slot = (int)cj_num(pkt, "slot", ap_slot);
 
-    /* Parse slot_data */
-    const char *sd = json_find(obj, "slot_data");
-    if (sd) {
-        v = json_find(sd, "goal");
-        if (v) ap_goal = (int)json_read_int(v);
+    cJSON *sd = cJSON_GetObjectItem(pkt, "slot_data");
+    ap_goal = (int)cj_num(sd, "goal", ap_goal);
+    ap_deathlink = cj_num(sd, "death_link", 0) != 0;
 
-        /* Tower items */
-        const char *ti = json_find(sd, "tower_items_in_overworld");
-        if (ti) {
-            unsigned int arr[MAX_TOWER_ITEMS];
-            num_tower_items = json_read_int_array(ti, arr, MAX_TOWER_ITEMS);
-            for (int i = 0; i < num_tower_items; i++)
-                tower_items[i] = (int)arr[i];
-        }
+    num_tower_items = 0;
+    cJSON *t;
+    cJSON_ArrayForEach(t, cJSON_GetObjectItem(sd, "tower_items_in_overworld")) {
+        if (cJSON_IsNumber(t) && num_tower_items < MAX_TOWER_ITEMS)
+            tower_items[num_tower_items++] = (int)t->valuedouble;
     }
 
-    /* Mark already-checked locations */
-    const char *cl = json_find(obj, "checked_locations");
-    if (cl) {
-        unsigned int arr[MAX_CHECKED];
-        int count = json_read_int_array(cl, arr, MAX_CHECKED);
-        for (int c = 0; c < count; c++) {
-            for (int i = 0; i < (int)NUM_LOCATIONS; i++) {
-                if (g_locations[i].ap_loc_code == arr[c])
-                    g_locations[i].checked = TRUE;
-            }
-            /* Also mark shop locations */
-            for (int i = 0; i < (int)NUM_SHOP_LOCS; i++) {
-                if (g_shop_locs[i].ap_loc_code == arr[c])
-                    shop_checked[i] = TRUE;
-            }
-        }
-        log_msg("  %d locations already checked", count);
+    int count = 0;
+    cJSON *c;
+    cJSON_ArrayForEach(c, cJSON_GetObjectItem(pkt, "checked_locations")) {
+        if(!cJSON_IsNumber(c)) continue;
+        DWORD code = (DWORD)(long long)c->valuedouble;
+        for (int i = 0; i < (int)NUM_LOCATIONS; i++)
+            if(g_locations[i].ap_loc_code == code) g_locations[i].checked = TRUE;
+        for (int i = 0; i < (int)NUM_SHOP_LOCS; i++)
+            if(g_shop_locs[i].ap_loc_code == code) shop_checked[i] = TRUE;
+        count++;
     }
+    log_msg(" %d locations already checked", count);
 
-    const char *pl = json_find(obj, "players");
-    for (const char *p = json_array_first(pl); p; p = json_array_next(p)) {
-        const char *sv = json_find(p, "slot");
-        const char *av = json_find(p, "alias");
-        if (!sv || !av) continue;
-        int s = (int)json_read_int(sv);
-        if (s >= 0 && s < MAX_PLAYERS)
-            json_read_str(av, player_names[s], sizeof(player_names[s]));
+    cJSON *p;
+    cJSON_ArrayForEach(p, cJSON_GetObjectItem(pkt, "players")) {
+        int s = (int)cj_num(p, "slot", -1);
+        const char *alias = cJSON_GetStringValue(cJSON_GetObjectItem(p, "alias"));
+        if (alias && s >= 0 && s < MAX_PLAYERS)
+            snprintf(player_names[s], sizeof(player_names[s]), "%s", alias);
     }
 
     ap_connected = TRUE;
     ap_connected_once = TRUE;
     con_printf("#0AConnected as %s", cfg_slot);
-    log_msg("Connected! slot=%d goal=%d tower_items=%d",
-            ap_slot, ap_goal, num_tower_items);
+
+    if(ap_deathlink) {
+        const char *upd = "[{\"cmd\":\"ConnectUpdate\",\"tags\":[\"AP\",\"DeathLink\"]}]";
+        ws_send_text(upd, (int)strlen(upd));
+        con_print("#28DeathLink on");
+    }
+
+    log_msg("Connected! slot=%d goal=%d tower_items=%d deathlink=%d",
+        ap_slot, ap_goal, num_tower_items, (int)ap_deathlink);
 }
 
 static void ap_handle_received_items(const char *obj) {
@@ -1546,7 +1552,7 @@ static void ap_handle_packet(cJSON *pkt) {
         ap_send_connect();
     }
     else if (strcmp(cmd, "Connected") == 0) {
-        ap_handle_connected(obj);
+        ap_handle_connected(pkt);
     }
     else if (strcmp(cmd, "ReceivedItems") == 0) {
         ap_handle_received_items(obj);
