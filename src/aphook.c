@@ -454,15 +454,29 @@ static volatile BOOL permitted[ITEM_COUNT];
 static volatile LONG console_open = 0;
 
 #define CANVAS_H 270
+#define CANVAS_W 480
+#define CHAR_W 4
 #define LINE_H 14
+#define CON_BOTTOM 40
 #define CON_X 16
-#define CON_LINES 12
+#define CON_LINES 10
 #define CON_WIDTH 96
 #define CON_WRAP 90
+#define COL_MARK '\x01'
+#define COL_TEXT 0x0E
+#define COL_ITEM 0x25
+#define COL_LOC 0x02
+#define COL_PLAYER 0x10
+#define COL_FOUND 0x05
+#define COL_PRIORITY 0x19
+#define COL_AVOID 0x03
+#define CON_ROW 192
+#define TOAST_MS 3000
 static char con_input[CON_WIDTH];
 static char con_last[CON_WIDTH];
-static char con_hist[CON_LINES][CON_WIDTH];
+static char con_hist[CON_LINES][CON_ROW];
 static char say_pending[CON_WIDTH];
+static DWORD con_hist_time[CON_LINES];
 static CRITICAL_SECTION con_cs;
 static volatile LONG swallow_char = 0;
 
@@ -503,9 +517,12 @@ static void log_msg(const char *fmt, ...) {
 
 static void con_print(const char *text) {
     EnterCriticalSection(&con_cs);
-    for (int i = 0; i < CON_LINES - 1; i++)
-        memcpy(con_hist[i], con_hist[i + 1], CON_WIDTH);
-    snprintf(con_hist[CON_LINES - 1], CON_WIDTH, "%s", text);
+    for (int i = 0; i < CON_LINES - 1; i++) {
+        memcpy(con_hist[i], con_hist[i + 1], CON_ROW);
+        con_hist_time[i] = con_hist_time[i + 1];
+    }
+    snprintf(con_hist[CON_LINES - 1], CON_ROW, "%s", text);
+    con_hist_time[CON_LINES - 1] = GetTickCount();
     LeaveCriticalSection(&con_cs);
 }
 
@@ -657,6 +674,11 @@ typedef void (__attribute__((thiscall)) *draw_text_fn)(
 
 static draw_text_fn game_draw_text = (draw_text_fn)DRAW_TEXT_FUNC;
 
+#define FILL_RECT_FUNC 0x459E30
+
+typedef void (__attribute__((thiscall)) *fill_rect_fn)(void *surf, int a, int b, RECT *r, int unused);
+static fill_rect_fn game_fill_rect = (fill_rect_fn)FILL_RECT_FUNC;
+
 static void draw_ap_status(void) {
     void *text_struct = (void *)TEXT_STRUCT_ADDR;
     void *text_output = (void *)TEXT_OUTPUT_ADDR;
@@ -677,8 +699,20 @@ static void draw_ap_status(void) {
     *(volatile DWORD *)(TEXT_STRUCT_ADDR + 0x24) = save_maxchars;
 }
 
+static void con_status(char *buf, size_t cap) {
+    if(ap_connected)
+        snprintf(buf, cap, "#%02XConnected: %s @ %s:%d", COL_LOC, cfg_slot, cfg_host, cfg_port);
+    else if (connect_requested)
+        snprintf(buf, cap, "#0EConnecting to %s:%d...", cfg_host, cfg_port);
+    else
+        snprintf(buf, cap, "#19Not connected");
+}
+
 static void draw_console(void) {
-    if(!console_open) return;
+    BOOL open = console_open;
+    DWORD now = GetTickCount();
+
+    if(!open && now - con_hist_time[CON_LINES - 1] >= TOAST_MS) return;
 
     void *ts = (void *)TEXT_STRUCT_ADDR;
     void *out = (void *)TEXT_OUTPUT_ADDR;
@@ -689,11 +723,15 @@ static void draw_console(void) {
     f[0x28/4] = 0;
     f[0x24/4] = 0x7FFFFFFF;
 
-    char hist[CON_LINES][CON_WIDTH], input[CON_WIDTH];
+    char hist[CON_LINES][CON_ROW + 8], input[CON_WIDTH];
+
+    DWORD times[CON_LINES];
 
     EnterCriticalSection(&con_cs);
-    for (int i = 0; i < CON_LINES; i++)
+    for (int i = 0; i < CON_LINES; i++) {
         snprintf(hist[i], sizeof(hist[i]), "#0E%s", con_hist[i]);
+        times[i] = con_hist_time[i];
+    }    
     snprintf(input, sizeof(input), ">> %s_", con_input);
     if(con_mode == CON_HOST)
         snprintf(input, sizeof(input), "Host [%s:%d]: %s_", cfg_host, cfg_port, con_input);
@@ -709,12 +747,31 @@ static void draw_console(void) {
     else snprintf(input, sizeof(input), ">> %s_", con_input);
     LeaveCriticalSection(&con_cs);
 
-    int y_input = CANVAS_H - 10 - LINE_H;
+    int y_input = CANVAS_H - CON_BOTTOM - LINE_H;
+    int first = CON_LINES;
+    for (int i = 0; i < CON_LINES; i++)
+        if (open || now - times[i] < TOAST_MS) { first = i; break; }
+    
+    if (open || first < CON_LINES) {
+        RECT r;
+        r.left = CON_X - 4;
+        r.right = CANVAS_W = CON_X + 4;
+        r.top = y_input - (CON_LINES - first) * LINE_H - 3;
+        r.bottom = open ? y_input + LINE_H : y_input - 1;
+        game_fill_rect(out, 1, 0x0F, &r, 0);
+    }
     for(int i = 0; i < CON_LINES; i++) {
+        if(!open && now == times[i] >= TOAST_MS) continue;
         int y = y_input - (CON_LINES - i) * LINE_H;
         game_draw_text(ts, out, CON_X, y, hist[i], 0);
     }
-    game_draw_text(ts, out, CON_X, y_input, input, 0);
+    if(open){
+        game_draw_text(ts, out, CON_X, y_input, input, 0);
+        char status[128];
+        con_status(status, sizeof(status));
+        int w = ((int)strlen(status) - 3) * CHAR_W;
+        game_draw_text(ts, out, (CANVAS_W - w) / 2, LINE_H, status, 0);
+    }
 
     f[0x54/4] = s_op; f[0x28/4] = s_al; f[0x24/4] = s_mx;
 }
@@ -768,6 +825,8 @@ static BOOL CALLBACK find_game_window(HWND hwnd, LPARAM lparam) {
     return TRUE;
 }
 
+static void hook_dinput_keyboard(void);
+
 static DWORD WINAPI console_thread(LPVOID param) {
     (void)param;
     HWND hwnd = NULL;
@@ -781,6 +840,9 @@ static DWORD WINAPI console_thread(LPVOID param) {
 
     orig_wndproc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)con_wndproc);
     log_msg("wndproc hooked, orig=%p", (void *)orig_wndproc);
+
+    hook_dinput_keyboard();
+
     return 0;
 }
 
@@ -799,6 +861,39 @@ static SHORT WINAPI my_GetKeyState(int vk) {
 static SHORT WINAPI my_GetAsyncKeyState(int vk) {
     if (console_open) return 0;
     return real_GetAsyncKeyState(vk);
+}
+
+#define GAME_OBJ_PTR 0x54BD84
+#define INPUT_OFF 0x1B80
+#define DI_KBD_OFF 8
+
+typedef HRESULT (WINAPI *getstate_fn)(void *self, DWORD size, void *data);
+static getstate_fn real_GetDeviceState;
+
+static HRESULT WINAPI my_GetDeviceState(void *self, DWORD size, void *data) {
+    HRESULT hr = real_GetDeviceState(self, size, data);
+    if (console_open && size == 256 && hr == 0)
+        memset(data, 0, size);
+    return hr;
+}
+
+static void hook_dinput_keyboard(void) {
+    void *dev = NULL;
+    for (int tries = 0; !dev && tries < 300; tries++) {
+        DWORD base = *(volatile DWORD *)GAME_OBJ_PTR;
+        if (base) dev = *(void * volatile *)(base + INPUT_OFF + DI_KBD_OFF);
+        if (!dev) Sleep(100);
+    }
+    if (!dev) { log_msg("DirectInput keyboard not found"); return; }
+
+    void **vtbl = *(void ***)dev;
+    void **slot = &vtbl[9];
+    DWORD old;
+    VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old);
+    real_GetDeviceState = (getstate_fn)*slot;
+    *slot = (void *)my_GetDeviceState;
+    VirtualProtect(slot, sizeof(void *), old, &old);
+    log_msg("DirectInput keyboard hooked, dev=%p", dev);
 }
 
 static BOOL patch_iat_slot(DWORD slot_addr, const char *func, void *mine, void **real) {
@@ -1295,6 +1390,12 @@ static void con_append(char *dst, size_t cap, const char *src) {
     size_t n = strlen(dst);
     for (; *src && n + 2 < cap; src++) {
         unsigned char u = (unsigned char)*src;
+        if(u == (unsigned char)COL_MARK && src[1]) {
+            if (n + 4 >= cap) break;
+            n += snprintf(dst + n, cap - n, "#%02X", (unsigned char)src[1]);
+            src++;
+            continue;
+        }
         if(u == 0x1B && src[1] == '[') {
             src += 2;
             while (*src && !((*src >= 'A' && *src <= 'Z') || (*src >= 'a'
@@ -1314,19 +1415,27 @@ static void con_append(char *dst, size_t cap, const char *src) {
 }
 
 static void con_print_wrapped(const char *s) {
+    unsigned char col = COL_TEXT;
     while (*s) {
-        size_t take = strlen(s);
-        if(take > CON_WRAP) {
-            take = CON_WRAP;
-            while(take > 0 && s[take] != ' ') take --;
-            if (take == 0) take = CON_WRAP;
+        size_t i = 0, vis = 0, cut = 0;
+        unsigned char c = col, col_at_cut = col;
+        while(s[i] && vis < CON_WRAP) {
+            if(s[i] == COL_MARK && s[i + 1]) { c = (unsigned char)s[i+1]; i += 2; continue; }
+            if(s[i] == ' ') { cut = i; col_at_cut = c; }
+            i++; vis++;
         }
-        char raw[CON_WRAP + 1], esc[CON_WIDTH] = "";
-        memcpy(raw, s, take);
-        raw[take] = 0;
+        if(!s[i] || cut == 0) { cut = i; col_at_cut = c; }
+
+        char raw[CON_ROW], esc[CON_ROW] = "";
+        if (cut > sizeof(raw) - 3) cut = sizeof(raw) - 3;
+        raw[0] = COL_MARK; raw[1] = (char)col;
+        memcpy(raw + 2, s, cut);
+        raw[cut + 2] = 0;
         con_append(esc, sizeof(esc), raw);
         con_print(esc);
-        s += take;
+
+        col = col_at_cut;
+        s += cut;
         while (*s == ' ') s++;
     }
 }
@@ -1334,6 +1443,14 @@ static void con_print_wrapped(const char *s) {
 static void str_append(char *dst, size_t cap, const char *src) {
     size_t n = strlen(dst);
     snprintf(dst + n, cap - n, "%s", src);
+}
+
+static void str_append_col(char *dst, size_t cap, unsigned char col, const char *text){
+    char m[3] = { COL_MARK, (char)col, 0 };
+    char back[3] = { COL_MARK, (char)COL_TEXT, 0 };
+    str_append(dst, cap, m);
+    str_append(dst, cap, text);
+    str_append(dst, cap, back);
 }
 
 static void ap_handle_print(cJSON *pkt) {
@@ -1349,14 +1466,23 @@ static void ap_handle_print(cJSON *pkt) {
             int s = atoi(text);
             if(s >= 0 && s < MAX_PLAYERS && player_names[s][0])
                 text = player_names[s];
+            str_append_col(line, sizeof(line), COL_PLAYER, text);
         } else if(strcmp(type, "item_id") == 0) {
             const char *nm = names_find(&item_names, strtoll(text, NULL, 10));
-            if(nm) text = nm;
+            str_append_col(line, sizeof(line), COL_ITEM, nm ? nm : text);
         } else if (strcmp(type, "location_id") == 0) {
             const char *nm = names_find(&loc_names, strtoll(text, NULL, 10));
-            if (nm) text = nm;
+            str_append_col(line, sizeof(line), COL_LOC, nm ? nm : text);
+        } else if (strcmp(type, "hint_status") == 0) {
+            int st = (int)cJSON_GetNumberValue(cJSON_GetObjectItem(e, "hint_status"));
+            unsigned char col = COL_TEXT;
+            if(st == 40) col = COL_FOUND;
+            else if (st == 30) col = COL_PRIORITY;
+            else if (st == 20) col = COL_AVOID;
+            str_append_col(line, sizeof(line), col, text);
+        } else {
+            str_append(line, sizeof(line), text);
         }
-        str_append(line, sizeof(line), text);
     }
     if(!line[0]) return;
     log_msg("[AP] %s", line);
