@@ -26,7 +26,158 @@
 #include <string.h>
 #include <time.h>
 
+#include "tinf.h"
+
 #pragma comment(lib, "ws2_32.lib")
+
+/* ========================================================================= */
+/* Minimal JSON Parser                                                       */
+/* ========================================================================= */
+
+static const char *skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+/* Skip a complete JSON value, return pointer past it */
+static const char *skip_value(const char *p) {
+    p = skip_ws(p);
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') { if (*p == '\\') p++; p++; }
+        if (*p == '"') p++;
+        return p;
+    }
+    if (*p == '{') {
+        int depth = 1; p++;
+        while (*p && depth > 0) {
+            if (*p == '{') depth++;
+            else if (*p == '}') depth--;
+            else if (*p == '"') { p++; while (*p && *p != '"') { if (*p == '\\') p++; p++; } }
+            p++;
+        }
+        return p;
+    }
+    if (*p == '[') {
+        int depth = 1; p++;
+        while (*p && depth > 0) {
+            if (*p == '[') depth++;
+            else if (*p == ']') depth--;
+            else if (*p == '"') { p++; while (*p && *p != '"') { if (*p == '\\') p++; p++; } }
+            p++;
+        }
+        return p;
+    }
+    /* number, true, false, null */
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n') p++;
+    return p;
+}
+
+/* Find key in object, return pointer to value. obj should point at '{' */
+static const char *json_find(const char *obj, const char *key) {
+    if (!obj) return NULL;
+    obj = skip_ws(obj);
+    if (*obj != '{') return NULL;
+    obj++;
+    int keylen = (int)strlen(key);
+    while (*obj && *obj != '}') {
+        obj = skip_ws(obj);
+        if (*obj != '"') break;
+        obj++;
+        if (strncmp(obj, key, keylen) == 0 && obj[keylen] == '"') {
+            obj += keylen + 1;
+            obj = skip_ws(obj);
+            if (*obj == ':') { obj++; return skip_ws(obj); }
+        }
+        /* skip this key */
+        while (*obj && *obj != '"') { if (*obj == '\\') obj++; obj++; }
+        if (*obj == '"') obj++;
+        obj = skip_ws(obj);
+        if (*obj == ':') obj++;
+        obj = skip_value(obj);
+        obj = skip_ws(obj);
+        if (*obj == ',') obj++;
+    }
+    return NULL;
+}
+
+/* Read a string value, copy into buf. Returns length. */
+static int json_read_str(const char *p, char *buf, int maxlen) {
+    if (!p || *p != '"') { buf[0] = 0; return 0; }
+    p++;
+    int i = 0;
+    while (*p && *p != '"' && i < maxlen - 1) {
+        if (*p == '\\') { p++; }
+        buf[i++] = *p++;
+    }
+    buf[i] = 0;
+    return i;
+}
+
+/* Read an integer value */
+static long json_read_int(const char *p) {
+    if (!p) return 0;
+    p = skip_ws(p);
+    return strtol(p, NULL, 10);
+}
+
+/* Read an unsigned integer value */
+static unsigned long json_read_uint(const char *p) {
+    if (!p) return 0;
+    p = skip_ws(p);
+    return strtoul(p, NULL, 10);
+}
+
+/* Parse an array of integers into out[], return count */
+static int json_read_int_array(const char *p, unsigned int *out, int max) {
+    if (!p || *p != '[') return 0;
+    p++;
+    int count = 0;
+    while (*p && *p != ']' && count < max) {
+        p = skip_ws(p);
+        if (*p == ']') break;
+        out[count++] = strtoul(p, NULL, 10);
+        while (*p && *p != ',' && *p != ']') p++;
+        if (*p == ',') p++;
+    }
+    return count;
+}
+
+/* Iterate array: returns pointer to first element. p should point at '[' */
+static const char *json_array_first(const char *p) {
+    if (!p || *p != '[') return NULL;
+    p = skip_ws(p + 1);
+    if (*p == ']') return NULL;
+    return p;
+}
+
+static const char *json_array_next(const char *p) {
+    p = skip_value(p);
+    p = skip_ws(p);
+    if (*p == ',') { p++; return skip_ws(p); }
+    return NULL;
+}
+
+static const char *json_obj_first(const char *p) {
+    if (!p) return NULL;
+    p = skip_ws(p);
+    if (*p != '{') return NULL;
+    p = skip_ws(p + 1);
+    return *p == '"' ? p: NULL;
+}
+
+static const char *json_key_value(const char *k, char *key, int keylen) {
+    json_read_str(k, key, keylen);
+    const char *p = skip_ws(skip_value(k));
+    if (*p != ':') return NULL;
+    return skip_ws(p + 1);
+}
+
+static const char *json_obj_next(const char *v) {
+    const char *p = skip_ws(skip_value(v));
+    if(*p != ',') return NULL;
+    return skip_ws(p+1);
+}
 
 /* ========================================================================= */
 /* Constants                                                                 */
@@ -39,6 +190,7 @@
 #define MAX_ITEM_QUEUE   128
 #define POLL_MS          16
 #define WS_BUF_SIZE      262144  /* 256 KB */
+#define WS_MSG_SIZE      (4 * 1024 * 1024)
 #define MSG_BUF_SIZE     65536
 #define GIVE_ITEM_ADDR   0x44F850
 #define IN_GAME_ADDR     0x53152C
@@ -256,6 +408,36 @@ static int ap_received_index = 0;
 #define MAX_PLAYERS 256
 static char player_names[MAX_PLAYERS][16];
 
+typedef struct { long id; char *name; } NameEntry;
+typedef struct { NameEntry *e; int count, cap; } NameTable;
+static NameTable item_names, loc_names;
+
+static void names_add(NameTable *t, long id, const char *name) {
+    if (t->count == t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 1024;
+        t->e = realloc(t->e, t->cap * sizeof(NameEntry));
+    }
+    t->e[t->count].id = id;
+    t->e[t->count].name = _strdup(name);
+    t->count++;
+}
+
+static const char *names_find(NameTable *t, long id) {
+    for (int i = 0; i < t->count; i++)
+        if (t->e[i].id == id) return t->e[i].name;
+    return NULL;
+}
+
+static void names_load(NameTable *t, const char *obj) {
+    char name[128];
+    for (const char *k = json_obj_first(obj); k; ) {
+        const char *v = json_key_value(k, name, sizeof(name));
+        if (!v) break;
+        names_add(t, json_read_int(v), name);
+        k = json_obj_next(v);
+    }
+}
+
 /* Tower items from slot_data */
 static int tower_items[MAX_TOWER_ITEMS];
 static int num_tower_items = 0;
@@ -275,11 +457,13 @@ static volatile LONG console_open = 0;
 #define CANVAS_H 270
 #define LINE_H 14
 #define CON_X 16
-#define CON_LINES 5
+#define CON_LINES 12
 #define CON_WIDTH 96
+#define CON_WRAP 90
 static char con_input[CON_WIDTH];
 static char con_last[CON_WIDTH];
 static char con_hist[CON_LINES][CON_WIDTH];
+static char say_pending[CON_WIDTH];
 static CRITICAL_SECTION con_cs;
 static volatile LONG swallow_char = 0;
 
@@ -361,7 +545,10 @@ static void con_submit(char *line) {
             InterlockedExchange(&connect_requested, 1);
             break;
         case CON_CHAT:
-            con_print(line);
+            if(!ap_connected) { con_print("#0CNot connected"); break; }
+            EnterCriticalSection(&con_cs);
+            snprintf(say_pending, sizeof(say_pending), "%s", line);
+            LeaveCriticalSection(&con_cs);
             break;
     }
 }
@@ -664,134 +851,6 @@ static BOOL install_render_hook(void) {
 }
 
 /* ========================================================================= */
-/* Minimal JSON Parser                                                       */
-/* ========================================================================= */
-
-static const char *skip_ws(const char *p) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    return p;
-}
-
-/* Skip a complete JSON value, return pointer past it */
-static const char *skip_value(const char *p) {
-    p = skip_ws(p);
-    if (*p == '"') {
-        p++;
-        while (*p && *p != '"') { if (*p == '\\') p++; p++; }
-        if (*p == '"') p++;
-        return p;
-    }
-    if (*p == '{') {
-        int depth = 1; p++;
-        while (*p && depth > 0) {
-            if (*p == '{') depth++;
-            else if (*p == '}') depth--;
-            else if (*p == '"') { p++; while (*p && *p != '"') { if (*p == '\\') p++; p++; } }
-            p++;
-        }
-        return p;
-    }
-    if (*p == '[') {
-        int depth = 1; p++;
-        while (*p && depth > 0) {
-            if (*p == '[') depth++;
-            else if (*p == ']') depth--;
-            else if (*p == '"') { p++; while (*p && *p != '"') { if (*p == '\\') p++; p++; } }
-            p++;
-        }
-        return p;
-    }
-    /* number, true, false, null */
-    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n') p++;
-    return p;
-}
-
-/* Find key in object, return pointer to value. obj should point at '{' */
-static const char *json_find(const char *obj, const char *key) {
-    if (!obj) return NULL;
-    obj = skip_ws(obj);
-    if (*obj != '{') return NULL;
-    obj++;
-    int keylen = (int)strlen(key);
-    while (*obj && *obj != '}') {
-        obj = skip_ws(obj);
-        if (*obj != '"') break;
-        obj++;
-        if (strncmp(obj, key, keylen) == 0 && obj[keylen] == '"') {
-            obj += keylen + 1;
-            obj = skip_ws(obj);
-            if (*obj == ':') { obj++; return skip_ws(obj); }
-        }
-        /* skip this key */
-        while (*obj && *obj != '"') { if (*obj == '\\') obj++; obj++; }
-        if (*obj == '"') obj++;
-        obj = skip_ws(obj);
-        if (*obj == ':') obj++;
-        obj = skip_value(obj);
-        obj = skip_ws(obj);
-        if (*obj == ',') obj++;
-    }
-    return NULL;
-}
-
-/* Read a string value, copy into buf. Returns length. */
-static int json_read_str(const char *p, char *buf, int maxlen) {
-    if (!p || *p != '"') { buf[0] = 0; return 0; }
-    p++;
-    int i = 0;
-    while (*p && *p != '"' && i < maxlen - 1) {
-        if (*p == '\\') { p++; }
-        buf[i++] = *p++;
-    }
-    buf[i] = 0;
-    return i;
-}
-
-/* Read an integer value */
-static long json_read_int(const char *p) {
-    if (!p) return 0;
-    p = skip_ws(p);
-    return strtol(p, NULL, 10);
-}
-
-/* Read an unsigned integer value */
-static unsigned long json_read_uint(const char *p) {
-    if (!p) return 0;
-    p = skip_ws(p);
-    return strtoul(p, NULL, 10);
-}
-
-/* Parse an array of integers into out[], return count */
-static int json_read_int_array(const char *p, unsigned int *out, int max) {
-    if (!p || *p != '[') return 0;
-    p++;
-    int count = 0;
-    while (*p && *p != ']' && count < max) {
-        p = skip_ws(p);
-        if (*p == ']') break;
-        out[count++] = strtoul(p, NULL, 10);
-        while (*p && *p != ',' && *p != ']') p++;
-        if (*p == ',') p++;
-    }
-    return count;
-}
-
-/* Iterate array: returns pointer to first element. p should point at '[' */
-static const char *json_array_first(const char *p) {
-    if (!p || *p != '[') return NULL;
-    p = skip_ws(p + 1);
-    if (*p == ']') return NULL;
-    return p;
-}
-
-static const char *json_array_next(const char *p) {
-    p = skip_value(p);
-    p = skip_ws(p);
-    if (*p == ',') { p++; return skip_ws(p); }
-    return NULL;
-}
-
-/* ========================================================================= */
 /* WebSocket Client (WinSock2)                                               */
 /* ========================================================================= */
 
@@ -867,6 +926,7 @@ static BOOL ws_connect(const char *host, int port) {
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n"
         "\r\n", host, port, ws_key);
 
     send(ws_sock, req, req_len, 0);
@@ -887,7 +947,18 @@ static BOOL ws_connect(const char *host, int port) {
         return FALSE;
     }
 
+    log_msg("compression %s", strstr(resp, "permessage-deflate") ? "accepted" : "declined");
+
     ws_recv_len = 0;
+    char *body = strstr(resp, "\r\n\r\n");
+    if (body) {
+        body += 4;
+        int extra = resp_len - (int)(body - resp);
+        if (extra > 0) {
+            memcpy(ws_recv_buf, body, extra);
+            ws_recv_len = extra;
+        }
+    }
     log_msg("WebSocket connected to %s:%d", host, port);
     return TRUE;
 }
@@ -965,6 +1036,9 @@ static int ws_recv_text(char *out, int maxlen) {
 
         BYTE b0 = (BYTE)ws_recv_buf[0];
         BYTE b1 = (BYTE)ws_recv_buf[1];
+        
+        int rsv1 = (b0 & 0x40) != 0;
+
         int opcode = b0 & 0x0F;
         int masked = (b1 & 0x80) != 0;
         unsigned long long payload_len = b1 & 0x7F;
@@ -1012,10 +1086,28 @@ static int ws_recv_text(char *out, int maxlen) {
             result = -1;
             done = 1;
         } else if (opcode == 0x1 || opcode == 0x2) {
-            int copy = ((int)payload_len < maxlen - 1) ? (int)payload_len : maxlen - 1;
-            memcpy(out, payload, copy);
-            out[copy] = 0;
-            result = copy;
+            if(rsv1) {
+                static BYTE zbuf[WS_BUF_SIZE + 8];
+                memcpy(zbuf, payload, (size_t)payload_len);
+                memcpy(zbuf + payload_len, "\x00\x00\xff\xff\x03\x00", 6);
+                unsigned int out_len = (unsigned int)(maxlen - 1);
+                int rc = tinf_uncompress(out, &out_len, zbuf, 
+                    (unsigned int)payload_len + 6);
+                if(rc != TINF_OK) {
+                    log_msg("deflate error %d (%d bytes in)", rc, (int)payload_len);
+                    result = -1;
+                } else {
+                    out[out_len] = 0;
+                    result = (int)out_len;
+                    log_msg("deflate: %d -> %u bytes", (int)payload_len, out_len);
+                }
+            } else {
+                int copy = ((int)payload_len < maxlen - 1) 
+                    ? (int)payload_len : maxlen - 1;
+                memcpy(out, payload, copy);
+                out[copy] = 0;
+                result = copy;
+            }
             done = 1;
         }
 
@@ -1060,6 +1152,19 @@ static BOOL ap_send_connect(void) {
         "\"tags\":[\"AP\"],"
         "\"slot_data\":true}]",
         cfg_slot, cfg_password, cfg_slot);
+    return ws_send_text(msg_buf, len);
+}
+
+static BOOL ap_send_say(const char *text) {
+    char esc[CON_WIDTH * 2];
+    size_t n = 0;
+    for (; *text && n + 2 < sizeof(esc); text++) {
+        if (*text == '"' || *text == '\\') esc[n++] = '\\';
+        esc[n++] = *text;
+    }
+    esc[n] = 0;
+    int len = snprintf(msg_buf, MSG_BUF_SIZE, 
+        "[{\"cmd\":\"Say\",\"text\":\"%s\"}]", esc);
     return ws_send_text(msg_buf, len);
 }
 
@@ -1197,13 +1302,36 @@ static void con_append(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
+static void con_print_wrapped(const char *s) {
+    while (*s) {
+        size_t take = strlen(s);
+        if(take > CON_WRAP) {
+            take = CON_WRAP;
+            while(take > 0 && s[take] != ' ') take --;
+            if (take == 0) take = CON_WRAP;
+        }
+        char raw[CON_WRAP + 1], esc[CON_WIDTH] = "";
+        memcpy(raw, s, take);
+        raw[take] = 0;
+        con_append(esc, sizeof(esc), raw);
+        con_print(esc);
+        s += take;
+        while (*s == ' ') s++;
+    }
+}
+
+static void str_append(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(dst);
+    snprintf(dst + n, cap - n, "%s", src);
+}
+
 static void ap_handle_print(const char *obj) {
     const char *data = json_find(obj, "data");
     if (!data) return;
     
-    char line[CON_WIDTH*2] = "";
+    char line[512] = "";
     for (const char *e = json_array_first(data); e; e = json_array_next(e)) {
-        char text[128], type[24] = "";
+        char text[512], type[24] = "";
         const char *tv = json_find(e, "text");
         const char *yv = json_find(e, "type");
         if (!tv) continue;
@@ -1213,22 +1341,35 @@ static void ap_handle_print(const char *obj) {
         if(strcmp(type, "player_id") == 0) {
             int s = atoi(text);
             if(s >= 0 && s < MAX_PLAYERS && player_names[s][0])
-                con_append(line, sizeof(line), player_names[s]);
+                str_append(line, sizeof(line), player_names[s]);
             else
-                con_append(line, sizeof(line), text);
+                str_append(line, sizeof(line), text);
         } else if(strcmp(type, "item_id") == 0) {
-            con_append(line, sizeof(line), "item:");
-            con_append(line, sizeof(line), text);
+            const char *nm = names_find(&item_names, atol(text));
+            str_append(line, sizeof(line), nm ? nm : text);
         } else if (strcmp(type, "location_id") == 0) {
-            con_append(line, sizeof(line), "loc:");
-            con_append(line, sizeof(line), text);
+            const char *nm = names_find(&loc_names, atol(text));
+            str_append(line, sizeof(line), nm ? nm : text);
         } else {
-            con_append(line, sizeof(line), text);
+            str_append(line, sizeof(line), text);
         }
     }
     if(!line[0]) return;
     log_msg("[AP] %s", line);
-    con_print(line);
+    con_print_wrapped(line);
+}
+
+static void ap_request_datapackage(const char *roominfo) {
+    if(item_names.count) return;
+    const char *gv = json_find(roominfo, "games");
+    for (const char *g = json_array_first(gv); g; g = json_array_next(g)) {
+        char game[96];
+        json_read_str(g, game, sizeof(game));
+        int len = snprintf(msg_buf, MSG_BUF_SIZE,
+            "[{\"cmd\":\"GetDataPackage\",\"games\":[\"%s\"]}]", game);
+        ws_send_text(msg_buf, len);
+        log_msg("requested datapackage: %s", game);
+    }
 }
 
 /* Process one AP packet (JSON object) */
@@ -1242,6 +1383,7 @@ static void ap_handle_packet(const char *obj) {
 
     if (strcmp(cmd, "RoomInfo") == 0) {
         log_msg("RoomInfo received, sending Connect...");
+        ap_request_datapackage(obj);
         ap_send_connect();
     }
     else if (strcmp(cmd, "Connected") == 0) {
@@ -1264,6 +1406,19 @@ static void ap_handle_packet(const char *obj) {
         con_printf("#0CRefused: %s", err);
         con_mode = CON_SLOT;
         InterlockedExchange(&connect_requested, 0);
+    }
+    else if (strcmp(cmd, "DataPackage") == 0) {
+        const char *games = json_find(json_find(obj, "data"), "games");
+        char game[96];
+        for (const char *k = json_obj_first(games); k; ) {
+            const char *gv = json_key_value(k, game, sizeof(game));
+            if (!gv) break;
+            names_load(&item_names, json_find(gv, "item_name_to_id"));
+            names_load(&loc_names, json_find(gv, "location_name_to_id"));
+            log_msg("datapackage %s: %d items, %d locations total",
+                game, item_names.count, loc_names.count);
+            k = json_obj_next(gv);
+        }
     }
 }
 
@@ -1534,7 +1689,7 @@ static DWORD WINAPI network_thread(LPVOID param) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     int retry_delay = 1000;
-    char *recv_buf = (char *)malloc(WS_BUF_SIZE);
+    char *recv_buf = (char *)malloc(WS_MSG_SIZE);
 
     while (!connect_requested) Sleep(100);
     while (1) {
@@ -1562,7 +1717,7 @@ static DWORD WINAPI network_thread(LPVOID param) {
         while (1) {
             if(!connect_requested) break;
             /* Try to receive a message */
-            int len = ws_recv_text(recv_buf, WS_BUF_SIZE - 1);
+            int len = ws_recv_text(recv_buf, WS_MSG_SIZE - 1);
             if (len > 0) {
                 recv_buf[len] = 0;
                 ap_process_message(recv_buf);
@@ -1599,6 +1754,14 @@ static DWORD WINAPI network_thread(LPVOID param) {
             } else {
                 LeaveCriticalSection(&loc_cs);
             }
+            char say[CON_WIDTH] = "";
+            EnterCriticalSection(&con_cs);
+            if (say_pending[0]) {
+                snprintf(say, sizeof(say), "%s", say_pending);
+                say_pending[0] = 0;
+            }
+            LeaveCriticalSection(&con_cs);
+            if(say[0]) ap_send_say(say);
         }
 
         /* Disconnected — cleanup and retry */
