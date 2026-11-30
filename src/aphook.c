@@ -1294,6 +1294,22 @@ static BOOL ap_send_say(const char *text) {
     return ws_send_text(msg_buf, len);
 }
 
+static void ap_send_deathlink(void) {
+    cJSON *arr = cJSON_CreateArray(), *p = cJSON_CreateObject(), *data = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "cmd", "Bounce");
+    cJSON *tags = cJSON_AddArrayToObject(p, "tags");
+    cJSON_AddItemToArray(tags, cJSON_CreateString("DeathLink"));
+    cJSON_AddNumberToObject(data, "time", (double)time(NULL));
+    cJSON_AddStringToObject(data, "source", cfg_slot);
+    cJSON_AddStringToObject(data, "cause", "They got him.");
+    cJSON_AddItemToObject(p, "data", data);
+    cJSON_AddItemToArray(arr, p);
+
+    char *s = cJSON_PrintUnformatted(arr);
+    if (s) { ws_send_text(s, (int)strlen(s)); cJSON_free(s); }
+    cJSON_Delete(arr);
+}
+
 static BOOL ap_send_location_checks(DWORD *codes, int count) {
     if (count == 0) return TRUE;
     char *p = msg_buf;
@@ -1582,6 +1598,23 @@ static void ap_handle_packet(cJSON *pkt) {
                 g->string, item_names.count, loc_names.count);
         }
     }
+    else if (strcmp(cmd, "Bounced") == 0) {
+        BOOL is_dl = FALSE;
+        cJSON *t;
+        cJSON_ArrayForEach(t, cJSON_GetObjectItem(pkt, "tags"))
+            if(cJSON_IsString(t) && strcmp(t->valuestring, "DeathLink") == 0) is_dl = TRUE;
+        
+        cJSON *data = cJSON_GetObjectItem(pkt, "data");
+        const char *src = cJSON_GetStringValue(cJSON_GetObjectItem(data, "source"));
+        const char *cause = cJSON_GetStringValue(cJSON_GetObjectItem(data, "cause"));
+
+        if(is_dl && ap_deathlink && src && strcmp(src, cfg_slot) != 0 ) {
+            char line[256];
+            snprintf(line, sizeof(line), "%s died%s%s", src, cause ? ": " : "", cause ? cause : "");
+            con_print_wrapped(line, TRUE);
+            InterlockedExchange(&death_in, 1);
+        }
+    }
     cJSON_free(obj);
 }
 
@@ -1785,12 +1818,16 @@ static DWORD WINAPI monitor_thread(LPVOID param) {
 
     DWORD prev_in_game = 1; /* we entered the loop already in-game */
 
+    volatile DWORD *hp = (volatile DWORD *)HP_ADDR;
+    DWORD last_hp = *hp;
+
     while (1) {
         DWORD cur_in_game = *in_game;
 
         /* Detect save load (in_game transitions 0→1) */
         if (cur_in_game == 1 && prev_in_game == 0) {
             log_msg("save loaded — re-syncing AP state");
+            last_hp = *hp;
             /* Re-give all permitted items (AP is source of truth) */
             for (int i = 0; i < ITEM_COUNT; i++) {
                 if (permitted[i])
@@ -1806,6 +1843,26 @@ static DWORD WINAPI monitor_thread(LPVOID param) {
             poll_location_flags();
             suppress_unauthorized();
             guard_tower_entry();
+
+            if (ap_deathlink) {
+                DWORD cur_hp = *hp;
+
+                if(InterlockedExchange(&death_in, 0) && cur_hp > 0) {
+                    death_from_link = TRUE;
+                    *hp = 0;
+                    log_msg("DeathLink: set HP %lu -> 0", (unsigned long)cur_hp);
+                    cur_hp = 0;
+                }
+
+                if(last_hp > 0 && cur_hp == 0) {
+                    if(death_from_link) death_from_link = FALSE;
+                    else {
+                        InterlockedExchange(&death_out, 1);
+                        con_print("#28DeathLink sent.");
+                    }
+                }
+                last_hp = cur_hp;
+            }
 
             /* Check for debug give file */
             FILE *gf = fopen(give_path, "r");
@@ -1933,6 +1990,11 @@ static DWORD WINAPI network_thread(LPVOID param) {
             }
             LeaveCriticalSection(&con_cs);
             if(say[0]) ap_send_say(say);
+
+            if(InterlockedExchange(&death_out, 0)) {
+                ap_send_deathlink();
+                log_msg("sent DeathLink");
+            }
         }
 
         /* Disconnected — cleanup and retry */
