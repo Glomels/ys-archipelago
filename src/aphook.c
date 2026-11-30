@@ -1019,7 +1019,7 @@ static BOOL ws_connect(const char *host, int port, BOOL use_tls) {
     ws_tls = FALSE;
     if(use_tls) {
         if(!tls_connect(ws_sock, host)) {
-            log_msg("TLS handshake with %s failed (0x%081X)", host, (unsigned long)tls_last_status());
+            log_msg("TLS handshake with %s failed (0x%08lX)", host, (unsigned long)tls_last_status());
             closesocket(ws_sock);
             ws_sock = INVALID_SOCKET;
             return FALSE;
