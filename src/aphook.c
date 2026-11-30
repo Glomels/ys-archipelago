@@ -515,16 +515,18 @@ static void log_msg(const char *fmt, ...) {
     va_end(ap);
 }
 
-static void con_print(const char *text) {
+static void con_print_ex(const char *text, BOOL toast) {
     EnterCriticalSection(&con_cs);
     for (int i = 0; i < CON_LINES - 1; i++) {
         memcpy(con_hist[i], con_hist[i + 1], CON_ROW);
         con_hist_time[i] = con_hist_time[i + 1];
     }
     snprintf(con_hist[CON_LINES - 1], CON_ROW, "%s", text);
-    con_hist_time[CON_LINES - 1] = GetTickCount();
+    con_hist_time[CON_LINES - 1] = (toast && !console_open) ? GetTickCount() : 0;
     LeaveCriticalSection(&con_cs);
 }
+
+static void con_print(const char *text) { con_print_ex(text, TRUE); }
 
 static void con_printf(const char *fmt, ...){
     char buf[CON_WIDTH];
@@ -561,6 +563,12 @@ static void con_submit(char *line) {
             InterlockedExchange(&connect_requested, 1);
             break;
         case CON_CHAT:
+            if(strcmp(line, "/connect") == 0) {
+                InterlockedExchange(&connect_requested, 0);
+                ap_connected_once = FALSE;
+                con_mode = CON_HOST;
+                break;
+            }
             if(!ap_connected) { con_print("#0CNot connected"); break; }
             EnterCriticalSection(&con_cs);
             snprintf(say_pending, sizeof(say_pending), "%s", line);
@@ -744,7 +752,7 @@ static void draw_console(void) {
 
     int y_input = CANVAS_H - CON_BOTTOM - LINE_H;
     for(int i = 0; i < CON_LINES; i++) {
-        if(!open && now == times[i] >= TOAST_MS) continue;
+        if(!open && now - times[i] >= TOAST_MS) continue;
         int y = y_input - (CON_LINES - i) * LINE_H;
         game_draw_text(ts, out, CON_X, y, hist[i], 0);
     }
@@ -764,6 +772,9 @@ static WNDPROC orig_wndproc;
 static LRESULT CALLBACK con_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if(msg == WM_KEYDOWN && wp == VK_OEM_3) {
         InterlockedExchange(&console_open, !console_open);
+        EnterCriticalSection(&con_cs);
+        for (int i = 0; i < CON_LINES; i++) con_hist_time[i] = 0;
+        LeaveCriticalSection(&con_cs);
         swallow_char = 1;
         return 0;
     }
@@ -1397,7 +1408,7 @@ static void con_append(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
-static void con_print_wrapped(const char *s) {
+static void con_print_wrapped(const char *s, BOOL toast) {
     unsigned char col = COL_TEXT;
     while (*s) {
         size_t i = 0, vis = 0, cut = 0;
@@ -1415,7 +1426,7 @@ static void con_print_wrapped(const char *s) {
         memcpy(raw + 2, s, cut);
         raw[cut + 2] = 0;
         con_append(esc, sizeof(esc), raw);
-        con_print(esc);
+        con_print_ex(esc, toast);
 
         col = col_at_cut;
         s += cut;
@@ -1469,7 +1480,12 @@ static void ap_handle_print(cJSON *pkt) {
     }
     if(!line[0]) return;
     log_msg("[AP] %s", line);
-    con_print_wrapped(line);
+
+    const char *ptype = cJSON_GetStringValue(cJSON_GetObjectItem(pkt, "type"));
+    cJSON *from = cJSON_GetObjectItem(pkt, "slot");
+    BOOL own_chat = ptype && strcmp(ptype, "Chat") == 0
+        && cJSON_IsNumber(from) && (int)from->valuedouble == ap_slot;
+    con_print_wrapped(line, !own_chat);
 }
 
 static void ap_request_datapackage(const char *roominfo) {
@@ -1798,8 +1814,8 @@ static DWORD WINAPI network_thread(LPVOID param) {
     int retry_delay = 1000;
     char *recv_buf = (char *)malloc(WS_MSG_SIZE);
 
-    while (!connect_requested) Sleep(100);
     while (1) {
+        while (!connect_requested) Sleep(100);
         log_msg("connecting to %s:%d...", cfg_host, cfg_port);
 
         if (!ws_connect(cfg_host, cfg_port)) {
@@ -1810,8 +1826,9 @@ static DWORD WINAPI network_thread(LPVOID param) {
                 InterlockedExchange(&connect_requested, 0);
                 continue;
             }
-            Sleep(retry_delay);
-            if (retry_delay < 30000) retry_delay *= 2;
+            for (int t = 0; t < retry_delay && connect_requested; t += 100)
+                Sleep(100);
+            if (retry_delay < 8000) retry_delay *= 2;
             continue;
         }
         retry_delay = 1000;
@@ -1875,7 +1892,8 @@ static DWORD WINAPI network_thread(LPVOID param) {
         ws_close();
         ap_connected = FALSE;
         log_msg("disconnected, retrying...");
-        Sleep(retry_delay);
+        for (int t = 0; t < retry_delay && connect_requested; t += 100)
+            Sleep(100);
     }
 
     free(recv_buf);
