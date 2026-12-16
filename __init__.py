@@ -41,6 +41,7 @@ from .regions import (
     LOCATION_RULES,
     BOSS_LOCATIONS,
     BOSS_ITEMS,
+    has_blue_amulet,
 )
 from .options import YsChroniclesOptions
 
@@ -258,21 +259,26 @@ class YsChroniclesWorld(World):
             silver_bell_loc.item_rule = lambda item: item.name != "Silver Bell"
 
         # Set completion condition based on goal
-        # Dark Fact is a location in Tower Upper gated by Blue Amulet
+        # Dark Fact is in Tower Upper, gated by Blue Amulet. Check the region
+        # and item directly: the "Boss: Dark Fact" location only exists when
+        # boss checks are enabled.
+        def can_defeat_dark_fact(state) -> bool:
+            return (state.can_reach_region("Tower Upper", self.player) and
+                    has_blue_amulet(state, self.player))
+
         if self.options.goal == 0:  # Dark Fact
-            self.multiworld.completion_condition[self.player] = \
-                lambda state: state.can_reach_location("Boss: Dark Fact", self.player)
+            self.multiworld.completion_condition[self.player] = can_defeat_dark_fact
         elif self.options.goal == 1:  # All Books
             from .regions import has_all_books
             self.multiworld.completion_condition[self.player] = \
                 lambda state: (
                     has_all_books(state, self.player) and
-                    state.can_reach_location("Boss: Dark Fact", self.player)
+                    can_defeat_dark_fact(state)
                 )
         elif self.options.goal == 2:  # All Bosses
             self.multiworld.completion_condition[self.player] = \
                 lambda state: (
-                    state.can_reach_location("Boss: Dark Fact", self.player) and
+                    can_defeat_dark_fact(state) and
                     state.can_reach_region("Shrine B3", self.player) and
                     state.can_reach_region("Mine B2", self.player) and
                     state.can_reach_region("Tower F8", self.player) and
